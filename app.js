@@ -77,6 +77,7 @@ const ICONS = {
   eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/>',
   flame: '<path d="M12 2.5c1.2 3.8 5.5 5.6 5.5 10.6a5.5 5.5 0 0 1-11 0c0-2.5 1.1-4.1 2.6-5.4.2 1.8 1 2.9 2.1 3.4C10.9 8.6 10.4 5.6 12 2.5z" fill="currentColor"/>',
+  person: '<circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6"/>',
   palette: '<circle cx="12" cy="12" r="9"/><circle cx="8" cy="10" r="1.3" fill="currentColor"/><circle cx="12" cy="7.5" r="1.3" fill="currentColor"/><circle cx="16" cy="10" r="1.3" fill="currentColor"/>',
 };
 
@@ -193,8 +194,8 @@ const Store = {
   },
   all(n) { return this.run(n, 'readonly', s => s.getAll()).then(r => r || []); },
   get(n, id) { return this.run(n, 'readonly', s => s.get(id)); },
-  put(n, o) { return this.run(n, 'readwrite', s => s.put(o)); },
-  del(n, id) { return this.run(n, 'readwrite', s => s.delete(id)); },
+  put(n, o) { Cloud.noteWrite(n, o.id); return this.run(n, 'readwrite', s => s.put(o)); },
+  del(n, id) { Cloud.noteWrite(n, id); return this.run(n, 'readwrite', s => s.delete(id)); },
 };
 
 // inkSlots / hlSlots are the saved colour circles (like GoodNotes); inkIdx / hlIdx is the one in use.
@@ -574,6 +575,9 @@ function makePad(canvas, api) {
   };
 
   canvas.addEventListener('pointerdown', e => {
+    // There is only one Pencil: if it touches down while an older stroke never got its "lifted"
+    // event (iPadOS drops it when a resting hand starts a gesture), finish that stroke first.
+    if (pid !== null && e.pointerType === 'pen' && e.pointerId !== pid) end({ pointerId: pid });
     if (pid !== null) return;
     if (e.pointerType === 'pen' && !S.prefs.penSeen) {
       S.prefs.penSeen = true; S.prefs.pencilOnly = true; savePrefs();
@@ -582,7 +586,7 @@ function makePad(canvas, api) {
     const [x, y] = point(e);
     const tool = api.tool ? api.tool() : S.prefs.tool;
     // Palm rejection: with "Pencil only" on, a finger may still drag a lasso selection.
-    if (e.pointerType === 'touch' && S.prefs.pencilOnly && !(tool === 'lasso' && overSelection(x, y))) return;
+    if (e.pointerType === 'touch' && S.prefs.pencilOnly && !(tool === 'lasso' && overSelection(x, y))) { e.preventDefault(); return; }
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
     try { canvas.setPointerCapture(e.pointerId); } catch {}
@@ -655,11 +659,46 @@ function makePad(canvas, api) {
   };
   canvas.addEventListener('pointerup', end);
   canvas.addEventListener('pointercancel', end);
+  canvas.addEventListener('lostpointercapture', end);
 
   const ro = new ResizeObserver(fit);
   ro.observe(canvas);
   return { redraw, destroy: () => ro.disconnect() };
 }
+
+// Palm rejection outside the writing area. With "Pencil only" on, while writing a card or a study answer:
+// a touch that rests (a hand, not a tap) or happens while the Pencil is busy doesn't press buttons,
+// and the page doesn't scroll or select text under the Pencil.
+const Palm = {
+  penAt: 0, down: new Map(), lastUp: null,
+  active() { return S.prefs.pencilOnly && (S.view.name === 'edit' || (S.view.name === 'study' && S.study?.think)); },
+  init() {
+    const pen = () => { this.penAt = Date.now(); };
+    document.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'pen') pen();
+      else if (e.pointerType === 'touch') this.down.set(e.pointerId, Date.now());
+    }, true);
+    document.addEventListener('pointermove', e => { if (e.pointerType === 'pen') pen(); }, true);
+    document.addEventListener('pointerup', e => {
+      if (e.pointerType === 'pen') { pen(); this.lastUp = null; return; }
+      if (e.pointerType !== 'touch') { this.lastUp = null; return; }
+      const start = this.down.get(e.pointerId) || Date.now();
+      this.down.delete(e.pointerId);
+      this.lastUp = { start, end: Date.now() };
+    }, true);
+    document.addEventListener('pointercancel', e => this.down.delete(e.pointerId), true);
+    document.addEventListener('click', e => {
+      const t = this.lastUp;
+      this.lastUp = null;
+      if (!t || !this.active() || e.target.closest?.('.overlay')) return;
+      const resting = t.end - t.start > 450;                 // a hand lying on the screen, not a tap
+      const whileWriting = this.penAt >= t.start - 700;      // the Pencil was busy around this touch
+      if (resting || whileWriting) { e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
+    // No scrolling or zooming under the Pencil while writing.
+    document.addEventListener('touchmove', e => { if (this.active() && !e.target.closest?.('.overlay, .tray-list, .shop-tabs')) e.preventDefault(); }, { passive: false });
+  },
+};
 
 // Press-and-hold (or right-click) on an element. Swallows the click that follows a hold.
 function longPress(el, fn) {
@@ -1409,7 +1448,7 @@ function viewEditor(v) {
   drawSeg();
   drawToolbar();
   const pos = cardsIn(card.folderId).findIndex(c => c.id === card.id) + 1;
-  return h('div', null,
+  return h('div', { class: 'writing-page' },
     topbar({
       back: { label: 'Done', go: () => finish(() => go({ name: 'folder', id: card.folderId })) },
       title: v.isNew ? 'New card' : `Card ${pos}`,
@@ -1545,7 +1584,7 @@ function viewStudy() {
       btn('Again', 'x', 'danger big', () => grade(false)),
       btn('Got it', 'check', 'good big', () => grade(true)));
     gradeRow = gradeBtns;
-    return h('div', null, header, hardPop, h('main', { class: 'main' }, h('div', { class: 'stage' },
+    return h('div', { class: 'writing-page' }, header, hardPop, h('main', { class: 'main' }, h('div', { class: 'stage' },
       ...progress(), thinkStage(st, card, gradeBtns))));
   }
 
@@ -1679,9 +1718,9 @@ const OUTSIDE_COLORS = [['Sand', '#E9C9A0'], ['Chalk', '#F4F1EA'], ['Sky', '#C9D
 
 const House = {
   d: null, timer: 0,
-  fresh() {
+  fresh(crowns = 100) {   // 100 is a welcome gift so the shop can be tried right away
     return {
-      id: 'house', crowns: 100,   // a welcome gift so the shop can be tried right away
+      id: 'house', crowns,
       roofColor: '#8E3B46', outsideColor: '#E9C9A0',
       owned: { floor: ['planks'], wall: ['plain'] },
       rooms: {
@@ -1700,8 +1739,14 @@ const House = {
     const d = await Store.get('meta', 'house');
     this.d = d && d.rooms ? d : this.fresh();
     // Items are shown bigger than they used to be: nudge anything that now pokes out back inside its room.
-    for (const i of this.d.items) if (i.room && HX.ITEMS[i.item]) [i.x, i.y] = HX.clampPos(i.item, i.x, i.y);
-    this.save();
+    let moved = false;
+    for (const i of this.d.items) {
+      if (!i.room || !HX.ITEMS[i.item]) continue;
+      const [x, y] = HX.clampPos(i.item, i.x, i.y);
+      if (x !== i.x || y !== i.y) { [i.x, i.y] = [x, y]; moved = true; }
+    }
+    // Saved quietly: opening the app isn't a change that should win over another device's newer house.
+    if (!d || moved) Cloud.quiet(() => Store.put('meta', this.d));
   },
   save() { clearTimeout(this.timer); this.timer = setTimeout(() => Store.put('meta', this.d), 250); },
   inRoom(id) { return this.d.items.filter(i => i.room === id); },
@@ -1765,7 +1810,7 @@ function viewHome() {
   const placed = House.d.items.filter(i => i.room).length;
   const best = [...ROOMS].sort((a, b) => House.inRoom(b.id).length - House.inRoom(a.id).length)[0].id;
   return h('div', null,
-    topbar({ actions: [crownChip(), btn('Settings', 'gear', 'ghost', openSettings, { hideLabel: true })] }),
+    topbar({ actions: [crownChip(), accountButton(), btn('Settings', 'gear', 'ghost', openSettings, { hideLabel: true })] }),
     h('main', { class: 'main' },
       h('div', { class: 'page-head' }, h('div', null, h('p', { class: 'muted' }, greet), h('h1', null, 'Inkdeck'))),
       h('div', { class: 'home-grid' },
@@ -2212,6 +2257,8 @@ function writtenText(text, color) {
 async function seedSample() {
   try { await Promise.race([document.fonts.load('500 80px Caveat'), new Promise(r => setTimeout(r, 1500))]); } catch {}
   const f = createFolder('Spanish · sample', FOLDER_COLORS[0]);
+  f.sample = true;
+  Store.put('folders', f);
   const pairs = [['el perro', 'the dog'], ['la manzana', 'the apple'], ['¿Dónde está la biblioteca?', 'Where is the library?'], ['tener hambre', 'to be hungry'], ['mañana', 'tomorrow / morning']];
   pairs.forEach(([q, a], i) => {
     const c = newCard(f.id);
@@ -2361,6 +2408,321 @@ const Clock = {
 };
 
 /* ======================================================================
+   Accounts: sign in with Supabase and keep cards, folders and the house in the account
+   ====================================================================== */
+
+// Every change is saved on the device first, then uploaded in the background.
+// `dirty` remembers what still has to be uploaded (with the time of the change),
+// so edits made offline or while signed out are sent later.
+// On download, the newer copy of each card, folder or house wins.
+const SYNC_TABLE = 'inkdeck_items';
+const KIND_OF_STORE = { cards: 'card', folders: 'folder' };
+
+const Cloud = {
+  sb: null, user: null, status: 'off', error: '', lastSync: 0, timer: 0,
+  applying: false, pulling: false, pushing: false,
+  sync: { id: 'sync', userId: null, dirty: {} },
+  onChange: null,   // redraws the account sheet while it's open
+
+  enabled() {
+    const c = window.INKDECK_CONFIG || {};
+    return !!(c.supabaseUrl && c.supabaseKey && window.supabase?.createClient);
+  },
+  async init() {
+    if (!this.enabled()) return;
+    const saved = await Store.get('meta', 'sync');
+    if (saved) this.sync = { id: 'sync', userId: saved.userId || null, dirty: saved.dirty || {} };
+    const c = window.INKDECK_CONFIG;
+    this.sb = window.supabase.createClient(c.supabaseUrl, c.supabaseKey, {
+      auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+    });
+    try {
+      const { data } = await this.sb.auth.getSession();
+      this.user = data.session?.user || null;
+    } catch { this.user = null; }
+    this.sb.auth.onAuthStateChange((_event, session) => {
+      const u = session?.user || null;
+      if ((u?.id || null) === (this.user?.id || null)) return;
+      this.user = u;
+      if (u) this.pull(true); else this.setStatus('signed-out');
+    });
+    this.setStatus(this.user ? 'syncing' : 'signed-out');
+    if (this.user) this.pull();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && this.user) this.pull(); });
+    window.addEventListener('online', () => { if (this.user) this.push(); });
+  },
+
+  /* ----- remembering local changes ----- */
+  key: (kind, id) => `${kind}:${id}`,
+  kindOf(store, id) { return KIND_OF_STORE[store] || (store === 'meta' && id === 'house' ? 'house' : null); },
+  noteWrite(store, id) {
+    const kind = this.kindOf(store, id);
+    if (!kind || this.applying || !this.enabled()) return;
+    this.sync.dirty[this.key(kind, id)] = Date.now();
+    this.saveSync();
+    this.schedule();
+  },
+  saveSync() { this.quiet(() => Store.put('meta', this.sync)); },
+  quiet(fn) { this.applying = true; try { fn(); } finally { this.applying = false; } },   // a local save that isn't uploaded
+  schedule() {
+    if (!this.user) return;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.push(), 1200);
+  },
+  localData(kind, id) {
+    if (kind === 'card') return S.cards.get(id) || null;
+    if (kind === 'folder') return folderById(id) || null;
+    if (kind === 'house') return House.d;
+    return null;
+  },
+
+  /* ----- applying what comes from the account ----- */
+  applyRow(row) {
+    this.applying = true;
+    try {
+      if (row.kind === 'card') {
+        if (row.deleted || !row.data) { S.cards.delete(row.id); Store.del('cards', row.id); }
+        else { S.cards.set(row.id, row.data); Store.put('cards', row.data); }
+      } else if (row.kind === 'folder') {
+        S.folders = S.folders.filter(f => f.id !== row.id);
+        if (row.deleted || !row.data) Store.del('folders', row.id);
+        else { S.folders.push(row.data); Store.put('folders', row.data); }
+      } else if (row.kind === 'house' && row.data?.rooms) {
+        House.d = row.data;
+        Store.put('meta', House.d);
+      }
+    } finally { this.applying = false; }
+  },
+  wipeLocal() {
+    this.applying = true;
+    try {
+      for (const id of S.cards.keys()) Store.del('cards', id);
+      for (const f of S.folders) Store.del('folders', f.id);
+      S.cards.clear(); S.folders = [];
+    } finally { this.applying = false; }
+    this.sync.dirty = {};
+  },
+  dropSample() {
+    const sample = S.folders.filter(f => f.sample || f.name === 'Spanish · sample');
+    this.applying = true;
+    try {
+      for (const f of sample) {
+        for (const c of cardsIn(f.id)) { S.cards.delete(c.id); Store.del('cards', c.id); delete this.sync.dirty[this.key('card', c.id)]; }
+        Store.del('folders', f.id);
+        delete this.sync.dirty[this.key('folder', f.id)];
+      }
+      S.folders = S.folders.filter(f => !sample.includes(f));
+    } finally { this.applying = false; }
+  },
+  markAllLocal(skipSample) {
+    const now = Date.now();
+    const sampleIds = new Set(S.folders.filter(f => f.sample || f.name === 'Spanish · sample').map(f => f.id));
+    for (const f of S.folders) if (!(skipSample && sampleIds.has(f.id))) this.sync.dirty[this.key('folder', f.id)] = now;
+    for (const c of S.cards.values()) if (!(skipSample && sampleIds.has(c.folderId))) this.sync.dirty[this.key('card', c.id)] = now;
+  },
+
+  /* ----- download, then upload ----- */
+  async pull(justSignedIn) {
+    if (!this.user || this.pulling) return;
+    this.pulling = true;
+    this.setStatus('syncing');
+    try {
+      const rows = [];
+      for (let from = 0; ; from += 500) {
+        const { data, error } = await this.sb.from(SYNC_TABLE).select('kind,id,data,deleted,updated')
+          .order('kind').order('id').range(from, from + 499);
+        if (error) throw error;
+        rows.push(...data);
+        if (data.length < 500) break;
+      }
+      const mine = this.sync.userId === this.user.id;
+      let note = '';
+      if (!mine) {
+        const hasCards = rows.some(r => r.kind !== 'house' && !r.deleted);
+        const houseRow = rows.find(r => r.kind === 'house' && !r.deleted && r.data?.rooms);
+        if (this.sync.userId) this.wipeLocal();          // the cards on this device belong to another account
+        else {
+          if (hasCards) this.dropSample();               // the account already has cards: no second sample deck
+          this.markAllLocal(hasCards);                   // first sign-in here: bring this device's cards along
+        }
+        if (houseRow) delete this.sync.dirty[this.key('house', 'house')];   // the account's house wins over this device's
+        else {
+          // A new account starts its house from scratch, with no crowns.
+          House.d = House.fresh(0);
+          Store.put('meta', House.d);
+          note = 'New account: your house starts fresh with 0 crowns.';
+        }
+        this.sync.userId = this.user.id;
+        this.saveSync();
+      }
+      for (const row of rows) {
+        const k = this.key(row.kind, row.id), local = this.sync.dirty[k];
+        if (local && local >= Number(row.updated)) continue;   // the copy on this device is newer
+        delete this.sync.dirty[k];
+        this.applyRow(row);
+      }
+      this.saveSync();
+      if (!mine && !S.folders.length && !S.cards.size) await seedSample();
+      render();
+      updateCrowns();
+      if (justSignedIn || !mine) toast(note || 'Signed in. Your cards and house are saved to your account.');
+      this.pulling = false;
+      await this.push();
+    } catch (e) {
+      this.pulling = false;
+      this.fail(e);
+    }
+  },
+  async push() {
+    if (!this.user || this.pushing || this.pulling) return;
+    const stamps = { ...this.sync.dirty };
+    const keys = Object.keys(stamps);
+    if (!keys.length) { this.lastSync = Date.now(); this.setStatus('synced'); return; }
+    this.pushing = true;
+    this.setStatus('syncing');
+    try {
+      const rows = keys.map(k => {
+        const i = k.indexOf(':'), kind = k.slice(0, i), id = k.slice(i + 1);
+        const data = this.localData(kind, id);
+        return { user_id: this.user.id, kind, id, data, deleted: !data, updated: stamps[k] };
+      });
+      for (let i = 0; i < rows.length; i += 20) {
+        const { error } = await this.sb.from(SYNC_TABLE).upsert(rows.slice(i, i + 20));
+        if (error) throw error;
+      }
+      for (const k of keys) if (this.sync.dirty[k] === stamps[k]) delete this.sync.dirty[k];   // unless changed again meanwhile
+      this.saveSync();
+      this.lastSync = Date.now();
+      this.pushing = false;
+      this.setStatus('synced');
+      if (Object.keys(this.sync.dirty).length) this.schedule();
+    } catch (e) {
+      this.pushing = false;
+      this.fail(e);
+    }
+  },
+  fail(e) {
+    this.error = e?.message || String(e);
+    this.setStatus(navigator.onLine === false ? 'offline' : 'error');
+    if (navigator.onLine !== false) { clearTimeout(this.timer); this.timer = setTimeout(() => this.push(), 30000); }
+  },
+
+  /* ----- signing in and out ----- */
+  async signIn(email, password) {
+    const { error } = await this.sb.auth.signInWithPassword({ email, password });
+    if (error) throw error;
+  },
+  async signUp(email, password) {
+    const { data, error } = await this.sb.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
+    if (error) throw error;
+    return !!data.session;   // false: the account first has to be confirmed by email
+  },
+  async signOut() {
+    await this.push();
+    await this.sb.auth.signOut();
+    this.user = null;
+    this.setStatus('signed-out');
+    toast('Signed out. Your cards stay on this iPad.');
+    render();
+  },
+
+  setStatus(s) {
+    this.status = s;
+    document.querySelectorAll('.account-btn').forEach(b => { b.dataset.status = s; });
+    this.onChange?.();
+  },
+  statusText() {
+    switch (this.status) {
+      case 'syncing': return 'Saving to your account…';
+      case 'synced': return `Saved to your account${this.lastSync ? ` · ${timeAgo(this.lastSync)}` : ''}`;
+      case 'offline': return 'Offline. Changes upload when you\'re back online.';
+      case 'error': return 'Couldn\'t reach your account. Trying again soon.';
+      default: return 'Not signed in';
+    }
+  },
+};
+
+function accountButton() {
+  if (!Cloud.enabled()) return null;
+  const b = btn(Cloud.user ? 'Account' : 'Sign in', 'person', 'ghost', openAccount, { hideLabel: true });
+  b.classList.add('account-btn');
+  b.dataset.status = Cloud.status;
+  return b;
+}
+
+// Plain-language versions of Supabase's sign-in errors.
+function authMessage(e) {
+  const m = (e?.message || '').toLowerCase();
+  if (m.includes('invalid login')) return 'That email and password don\'t match. Check both and try again.';
+  if (m.includes('email not confirmed')) return 'Please confirm your email first: open the link we sent you, then sign in.';
+  if (m.includes('already registered') || m.includes('already been registered')) return 'There\'s already an account with this email. Sign in instead.';
+  if (m.includes('password') && m.includes('6')) return 'The password needs at least 6 characters.';
+  if (m.includes('rate limit') || m.includes('too many')) return 'Too many tries in a short time. Wait a few minutes, then try again.';
+  if (m.includes('fetch') || m.includes('network')) return 'No connection to the internet. Try again when you\'re online.';
+  return e?.message || 'Something went wrong. Try again.';
+}
+
+function openAccount() {
+  const body = h('div', { class: 'settings account' });
+  let mode = 'in', busy = false, message = '', isError = false;
+  const email = h('input', { class: 'input', id: 'account-email', type: 'email', autocomplete: 'email', placeholder: 'you@example.com', autocapitalize: 'off' });
+  const password = h('input', { class: 'input', id: 'account-password', type: 'password', autocomplete: 'current-password', placeholder: 'At least 6 characters' });
+
+  async function submit() {
+    const e = email.value.trim(), p = password.value;
+    if (!e || !p) { message = 'Enter your email and a password.'; isError = true; return draw(); }
+    busy = true; message = ''; draw();
+    try {
+      if (mode === 'in') {
+        await Cloud.signIn(e, p);
+        S.modalClose?.();
+        return;
+      }
+      const signedIn = await Cloud.signUp(e, p);
+      if (signedIn) { S.modalClose?.(); return; }
+      mode = 'in';
+      message = `Almost done: we sent a confirmation email to ${e}. Open the link in it, then sign in here.`;
+      isError = false;
+    } catch (err) {
+      message = authMessage(err); isError = true;
+    }
+    busy = false;
+    draw();
+  }
+
+  function draw() {
+    if (Cloud.user) {
+      body.replaceChildren(
+        h('div', { class: 'sgroup' },
+          h('div', { class: 'srow' }, h('div', { class: 'srow-text' }, h('span', null, Cloud.user.email), h('small', null, Cloud.statusText())))),
+        h('p', { class: 'settings-foot' }, 'Your cards, folders and house are saved to your account, so you can sign in on another device and carry on.'),
+        h('div', { class: 'controls' },
+          btn('Save now', 'upload', 'soft', () => Cloud.pull()),
+          btn('Sign out', null, 'danger', async () => { S.modalClose?.(); await Cloud.signOut(); })));
+      return;
+    }
+    password.setAttribute('autocomplete', mode === 'in' ? 'current-password' : 'new-password');
+    body.replaceChildren(
+      h('div', { class: 'seg', role: 'group', 'aria-label': 'Sign in or create an account' },
+        h('button', { type: 'button', 'aria-pressed': String(mode === 'in'), onclick: () => { mode = 'in'; message = ''; draw(); } }, 'Sign in'),
+        h('button', { type: 'button', 'aria-pressed': String(mode === 'up'), onclick: () => { mode = 'up'; message = ''; draw(); } }, 'Create account')),
+      h('label', { class: 'field', for: 'account-email' }, 'Email', email),
+      h('label', { class: 'field', for: 'account-password' }, 'Password', password),
+      message ? h('p', { class: `account-msg${isError ? ' error' : ''}`, role: isError ? 'alert' : 'status' }, message) : null,
+      h('button', { type: 'button', class: 'btn primary big account-go', disabled: busy, onclick: submit },
+        busy ? 'One moment…' : mode === 'in' ? 'Sign in' : 'Create account'),
+      h('p', { class: 'settings-foot' }, mode === 'up'
+        ? 'A new account starts with your cards from this iPad and a fresh house with 0 crowns.'
+        : 'Signed in, everything you do is saved to your account.'));
+  }
+  for (const el of [email, password]) el.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+  Cloud.onChange = () => { if (body.isConnected && !busy) draw(); };
+  draw();
+  modal({ title: Cloud.user ? 'Account' : 'Sign in to Inkdeck', body, onClose: () => { Cloud.onChange = null; },
+    actions: [{ label: 'Close', run: c => c() }] });
+}
+
+/* ======================================================================
    Settings
    ====================================================================== */
 
@@ -2395,6 +2757,12 @@ function openSettings() {
         row('Write my answer before flipping', toggle(S.prefs.thinkFirst, 'Write my answer before flipping', () => { S.prefs.thinkFirst = !S.prefs.thinkFirst; savePrefs(); draw(); }),
           'Adds a blank space to gather your thoughts, then shows your answer next to the real one')),
       h('p', { class: 'settings-foot' }, `Cards you get wrong at least twice recently are marked Tricky. Get one right ${TRICKY_CLEAR} times in a row to clear it.`),
+      Cloud.enabled() ? h('p', { class: 'settings-head' }, 'Account') : null,
+      Cloud.enabled() ? h('div', { class: 'sgroup' },
+        h('button', { type: 'button', class: 'srow srow-btn', onclick: () => { S.modalClose?.(); openAccount(); } },
+          h('span', { class: 'srow-text' }, h('span', null, Cloud.user ? Cloud.user.email : 'Sign in'),
+            h('small', null, Cloud.user ? Cloud.statusText() : 'Save your cards and house to your account')),
+          icon('right'))) : null,
       h('p', { class: 'settings-head' }, 'Your cards'),
       h('div', { class: 'sgroup' },
         h('button', { type: 'button', class: 'srow srow-btn', onclick: () => { S.modalClose?.(); openBackup(); } },
@@ -2433,6 +2801,8 @@ async function boot() {
   }
   await House.load();
   Clock.load();
+  Palm.init();
+  await Cloud.init();
   render();
   await new Promise(r => setTimeout(r, Math.max(0, (reduceMotion() ? 300 : 1100) - (Date.now() - t0))));
   splash.classList.add('out');
