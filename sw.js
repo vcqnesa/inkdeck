@@ -1,5 +1,5 @@
 // Offline support: keeps the app files cached so Inkdeck opens without internet.
-// Bump VERSION whenever you change app.js / app.css so devices pick up the update.
+// Bump VERSION whenever you change app.js / app.css / house-art.js so devices pick up the update.
 const VERSION = 'inkdeck-v12';
 const FILES = ['./', 'index.html', 'app.css', 'app.js', 'house-art.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 

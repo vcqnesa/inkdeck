@@ -867,3 +867,4 @@ window.InkHouse = {
   drawRoof, drawStorey, drawGround,
 };
 })();
+
