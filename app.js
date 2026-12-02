@@ -2778,6 +2778,15 @@ function openSettings() {
 
 const SPLASH_ART = '<svg viewBox="0 0 96 96" aria-hidden="true"><rect x="14" y="36" width="68" height="44" rx="4" fill="#FFFEF9" stroke="#3D2B22" stroke-width="3"/><path d="M15 50h66" stroke="#E2545C" stroke-width="2.5"/><path d="M15 60h66M15 69h66" stroke="#BCD0EC" stroke-width="2"/><path d="M26 66c4-7 6 2 10-2s5-7 8-1 4 4 8-1" fill="none" stroke="#007AFF" stroke-width="3" stroke-linecap="round"/><path d="M28 30l7 6 13-17 13 17 7-6-3 12H31z" fill="#F5B400" stroke="#9A6B00" stroke-width="2.5" stroke-linejoin="round"/><circle cx="48" cy="16" r="3" fill="#F5B400" stroke="#9A6B00" stroke-width="2"/></svg>';
 
+// Safari can still pick text with a double tap on some elements: clear any selection outside text fields.
+document.addEventListener('selectionchange', () => {
+  const el = document.activeElement;
+  if (el && /^(INPUT|TEXTAREA)$/.test(el.tagName)) return;
+  const sel = window.getSelection?.();
+  if (sel && !sel.isCollapsed) sel.removeAllRanges();
+});
+document.addEventListener('dblclick', e => { if (!e.target.closest?.('input, textarea')) e.preventDefault(); });
+
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && S.modalClose) { S.modalClose(); return; }
   if (e.key === 'Escape' && Clock.open) { Clock.close(); return; }
